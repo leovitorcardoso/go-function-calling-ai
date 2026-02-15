@@ -36,6 +36,15 @@ func (h *ChatbotHandler) Chat(c *gin.Context) {
 	// Process chat message
 	response, sessionID, err := h.geminiService.ProcessChatMessage(req.Message, req.SessionID)
 	if err != nil {
+		// Check if it's a rate limit error
+		if err == services.ErrRateLimitExceeded {
+			c.JSON(http.StatusTooManyRequests, models.ErrorResponse{
+				Error:   "Rate limit exceeded",
+				Details: []string{"Too many requests. Please try again in a moment."},
+			})
+			return
+		}
+
 		// Check if it's a Gemini unavailable error
 		if err == services.ErrGeminiUnavailable {
 			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{

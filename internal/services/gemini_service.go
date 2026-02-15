@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/generative-ai-go/genai"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/option"
 )
 
@@ -16,6 +17,7 @@ var (
 	ErrEmptyMessage      = errors.New("message cannot be empty")
 	ErrGeminiUnavailable = errors.New("Gemini AI service is unavailable")
 	ErrFunctionNotFound  = errors.New("function handler not found")
+	ErrRateLimitExceeded = errors.New("rate limit exceeded, please try again later")
 )
 
 // FunctionHandler is a function that executes a tool call
@@ -93,6 +95,7 @@ type GeminiService struct {
 	model            *genai.GenerativeModel
 	functionHandlers map[string]FunctionHandler
 	sessionManager   *SessionManager
+	rateLimiter      *rate.Limiter
 	mu               sync.RWMutex
 }
 
@@ -108,7 +111,14 @@ func NewGeminiService(apiKey string) (*GeminiService, error) {
 		return nil, fmt.Errorf("failed to create Gemini client: %w", err)
 	}
 
-	model := client.GenerativeModel("gemini-1.5-flash")
+	model := client.GenerativeModel("gemini-2.5-pro")
+	
+	// Set system instruction to respond in the same language as the user's question
+	model.SystemInstruction = &genai.Content{
+		Parts: []genai.Part{
+			genai.Text("You are a helpful AI assistant for an e-commerce system. You have access to functions to manage products, customers, orders, and analytics. Always respond in the same language as the user's question. If the user asks in Portuguese, respond in Portuguese. If they ask in English, respond in English. Maintain a friendly and professional tone."),
+		},
+	}
 	
 	// Configure model
 	model.SetTemperature(0.7)
@@ -123,11 +133,17 @@ func NewGeminiService(apiKey string) (*GeminiService, error) {
 		},
 	}
 
+	// Create rate limiter: 10 requests per minute (adjust as needed)
+	// rate.Limit(10.0/60.0) = 10 requests per 60 seconds
+	// Burst of 5 allows short bursts of requests
+	rateLimiter := rate.NewLimiter(rate.Limit(10.0/60.0), 5)
+
 	return &GeminiService{
 		client:           client,
 		model:            model,
 		functionHandlers: make(map[string]FunctionHandler),
 		sessionManager:   NewSessionManager(),
+		rateLimiter:      rateLimiter,
 	}, nil
 }
 
@@ -145,6 +161,11 @@ func (gs *GeminiService) RegisterFunctionHandlers(handlers map[string]FunctionHa
 func (gs *GeminiService) ProcessChatMessage(message string, sessionID string) (string, string, error) {
 	if message == "" {
 		return "", "", ErrEmptyMessage
+	}
+
+	// Check rate limit before processing
+	if !gs.rateLimiter.Allow() {
+		return "", "", ErrRateLimitExceeded
 	}
 
 	// Get or create session
@@ -249,20 +270,32 @@ func (gs *GeminiService) executeFunctionCall(name string, args map[string]interf
 	// Execute handler
 	result, err := handler(args)
 	if err != nil {
+		fmt.Printf("Function call error for %s: %v\n", name, err)
 		return nil, err
 	}
 
-	// Convert result to map[string]interface{}
-	resultMap := make(map[string]interface{})
-	
-	// Marshal and unmarshal to convert to map
+	// Convert result to map[string]interface{} using JSON marshaling
+	// This ensures all types are properly converted to JSON-compatible types
 	jsonData, err := json.Marshal(result)
 	if err != nil {
+		fmt.Printf("Failed to marshal function result for %s: %v\n", name, err)
 		return nil, fmt.Errorf("failed to marshal function result: %w", err)
 	}
 
+	// For arrays, wrap in a map with "items" key
+	// For objects, unmarshal directly
+	var resultMap map[string]interface{}
+	
+	// Try to unmarshal as map first
 	if err := json.Unmarshal(jsonData, &resultMap); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal function result: %w", err)
+		// If it fails, it's probably an array, so wrap it
+		var resultArray []interface{}
+		if err := json.Unmarshal(jsonData, &resultArray); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal function result: %w", err)
+		}
+		resultMap = map[string]interface{}{
+			"items": resultArray,
+		}
 	}
 
 	return resultMap, nil
